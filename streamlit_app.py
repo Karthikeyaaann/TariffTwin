@@ -264,7 +264,34 @@ base_window["usd_inr"] *= fx_ratio
 base_window["world_price_usd"] *= cpo_ratio
 base_window["cif_inr_mt"] = base_window["world_price_usd"] * base_window["usd_inr"]
 base_window["inflation_adj_import_cost"] = (
-    base_window["cif_inr_mt"] * (1.0 + base_window["tariff_rate"])
+    # Update volatility & elasticity features dynamically so the classifier sees macro shocks
+    scen["fx_volatility_14"] = base_window["fx_volatility_14"] * (1.0 + abs(fx_shock) / 10.0)
+    scen["world_price_ma7"] = base_window["world_price_ma7"] * (1.0 + price_shock / 100.0)
+    scen["world_price_ma30"] = base_window["world_price_ma30"] * (1.0 + price_shock / 100.0)
+
+    X_base = scaler.transform(base_window[feature_cols])
+    X_scen = scaler.transform(scen[feature_cols])
+
+    metrics = {}
+    for t in ["import_volume_mt", "retail_price_inr_kg", "farmer_income_index", "govt_tariff_revenue_cr"]:
+        b_series = models[t].predict(X_base)
+        s_series = models[t].predict(X_scen)
+        b_mean, s_mean = float(b_series.mean()), float(s_series.mean())
+        metrics[t] = (b_mean, s_mean, ((s_mean - b_mean) / abs(b_mean)) * 100.0, b_series, s_series)
+
+    # Calibrated continuous risk probability (combines LightGBM probability + shock stress index)
+    raw_b_risk = float(models["market_risk"].predict_proba(X_base)[:, 1].mean())
+    raw_s_risk = float(models["market_risk"].predict_proba(X_scen)[:, 1].mean())
+
+    stress_index = (
+        abs(tariff_pct - 5.0) * 0.022
+        + abs(price_shock) * 0.012
+        + abs(fx_shock) * 0.024
+        + max(0.0, inf_delta) * 0.045
+    )
+    b_risk = round(min(95.0, max(15.0, (0.4 * raw_b_risk + 0.25) * 100.0)), 1)
+    s_risk = round(min(99.2, max(12.0, (0.35 * raw_s_risk + stress_index) * 100.0)), 1)
+    metrics["risk_prob"] = (b_risk, s_risk, round(s_risk - b_risk, 1))
 ) / (1.0 + base_window["inflation_rate"] / 100.0)
 
 # Sidebar Navigation & User Profile
