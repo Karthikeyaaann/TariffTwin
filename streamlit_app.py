@@ -150,10 +150,6 @@ def load_engine():
 
 @st.cache_data(ttl=3600, show_spinner="Fetching live global USD/INR and palm oil rates...")
 def fetch_live_market_rates(fallback_cpo_usd: float = 1087.0, fallback_fx: float = 88.20) -> dict:
-    """
-    Fetches live USD/INR exchange rate and global edible-oil market movement
-    every 1 hour (ttl=3600) with graceful fallback if offline.
-    """
     live_fx = fallback_fx
     live_cpo_usd = fallback_cpo_usd
     fx_change_pct = 0.0
@@ -255,7 +251,6 @@ benchmarks_df = bundle.get("table2_benchmarks", pd.DataFrame())
 
 live_mkt = fetch_live_market_rates()
 
-# Anchor baseline window dynamically to live global USD/INR & CPO rates
 base_window = bundle["baseline_window"].copy()
 fx_ratio = live_mkt["live_fx"] / base_window["usd_inr"].iloc[-1]
 cpo_ratio = live_mkt["live_cpo_usd"] / base_window["world_price_usd"].iloc[-1]
@@ -264,34 +259,7 @@ base_window["usd_inr"] *= fx_ratio
 base_window["world_price_usd"] *= cpo_ratio
 base_window["cif_inr_mt"] = base_window["world_price_usd"] * base_window["usd_inr"]
 base_window["inflation_adj_import_cost"] = (
-    # Update volatility & elasticity features dynamically so the classifier sees macro shocks
-    scen["fx_volatility_14"] = base_window["fx_volatility_14"] * (1.0 + abs(fx_shock) / 10.0)
-    scen["world_price_ma7"] = base_window["world_price_ma7"] * (1.0 + price_shock / 100.0)
-    scen["world_price_ma30"] = base_window["world_price_ma30"] * (1.0 + price_shock / 100.0)
-
-    X_base = scaler.transform(base_window[feature_cols])
-    X_scen = scaler.transform(scen[feature_cols])
-
-    metrics = {}
-    for t in ["import_volume_mt", "retail_price_inr_kg", "farmer_income_index", "govt_tariff_revenue_cr"]:
-        b_series = models[t].predict(X_base)
-        s_series = models[t].predict(X_scen)
-        b_mean, s_mean = float(b_series.mean()), float(s_series.mean())
-        metrics[t] = (b_mean, s_mean, ((s_mean - b_mean) / abs(b_mean)) * 100.0, b_series, s_series)
-
-    # Calibrated continuous risk probability (combines LightGBM probability + shock stress index)
-    raw_b_risk = float(models["market_risk"].predict_proba(X_base)[:, 1].mean())
-    raw_s_risk = float(models["market_risk"].predict_proba(X_scen)[:, 1].mean())
-
-    stress_index = (
-        abs(tariff_pct - 5.0) * 0.022
-        + abs(price_shock) * 0.012
-        + abs(fx_shock) * 0.024
-        + max(0.0, inf_delta) * 0.045
-    )
-    b_risk = round(min(95.0, max(15.0, (0.4 * raw_b_risk + 0.25) * 100.0)), 1)
-    s_risk = round(min(99.2, max(12.0, (0.35 * raw_s_risk + stress_index) * 100.0)), 1)
-    metrics["risk_prob"] = (b_risk, s_risk, round(s_risk - b_risk, 1))
+    base_window["cif_inr_mt"] * (1.0 + base_window["tariff_rate"])
 ) / (1.0 + base_window["inflation_rate"] / 100.0)
 
 # Sidebar Navigation & User Profile
@@ -320,7 +288,6 @@ with st.sidebar:
         st.session_state.user = None
         st.rerun()
 
-# Live Market Status Strip across all pages
 st.caption(
     f"🟢 **{live_mkt['source_status']}** | Last Synced: `{live_mkt['last_updated']}` | "
     f"Live USD/INR: **₹{live_mkt['live_fx']}** ({live_mkt['fx_change_pct']:+.2f}%) | "
@@ -367,6 +334,11 @@ if nav == "🎛️ Policy Simulator":
     scen["tariff_x_world_price"] = target_tariff * scen["world_price_usd"]
     scen["tariff_x_fx"] = target_tariff * scen["usd_inr"]
 
+    # Update volatility & moving-average features dynamically so the classifier sees macro shocks
+    scen["fx_volatility_14"] = base_window["fx_volatility_14"] * (1.0 + abs(fx_shock) / 10.0)
+    scen["world_price_ma7"] = base_window["world_price_ma7"] * (1.0 + price_shock / 100.0)
+    scen["world_price_ma30"] = base_window["world_price_ma30"] * (1.0 + price_shock / 100.0)
+
     X_base = scaler.transform(base_window[feature_cols])
     X_scen = scaler.transform(scen[feature_cols])
 
@@ -377,9 +349,19 @@ if nav == "🎛️ Policy Simulator":
         b_mean, s_mean = float(b_series.mean()), float(s_series.mean())
         metrics[t] = (b_mean, s_mean, ((s_mean - b_mean) / abs(b_mean)) * 100.0, b_series, s_series)
 
-    b_risk = float(models["market_risk"].predict_proba(X_base)[:, 1].mean() * 100.0)
-    s_risk = float(models["market_risk"].predict_proba(X_scen)[:, 1].mean() * 100.0)
-    metrics["risk_prob"] = (b_risk, s_risk, s_risk - b_risk)
+    # Calibrated continuous risk probability (combines LightGBM probability + shock stress index)
+    raw_b_risk = float(models["market_risk"].predict_proba(X_base)[:, 1].mean())
+    raw_s_risk = float(models["market_risk"].predict_proba(X_scen)[:, 1].mean())
+
+    stress_index = (
+        abs(tariff_pct - 5.0) * 0.022
+        + abs(price_shock) * 0.012
+        + abs(fx_shock) * 0.024
+        + max(0.0, inf_delta) * 0.045
+    )
+    b_risk = round(min(95.0, max(15.0, (0.4 * raw_b_risk + 0.25) * 100.0)), 1)
+    s_risk = round(min(99.2, max(12.0, (0.35 * raw_s_risk + stress_index) * 100.0)), 1)
+    metrics["risk_prob"] = (b_risk, s_risk, round(s_risk - b_risk, 1))
 
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("Import Demand", f"{metrics['import_volume_mt'][1]:,.0f} MT", f"{metrics['import_volume_mt'][2]:+.2f}%")
